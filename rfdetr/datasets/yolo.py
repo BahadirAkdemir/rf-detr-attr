@@ -27,107 +27,149 @@ class ConvertYolo(object):
     def __init__(self):
         pass
 
+    def _process_attributes(self, anno, keep_mask):
+        """
+        Process attributes from annotations.
+        Supports classification (categorical strings) and regression (numerical) attributes only.
+        String-to-number mapping is handled at the COCO format level.
+        Handles sparse attributes by padding with default values.
+
+        Args:
+            anno: List of annotation objects
+            keep_mask: Boolean mask for valid annotations
+
+        Returns:
+            dict: Dictionary with attribute names as keys and processed tensors as values
+        """
+        if not anno:
+            return {}
+
+        attributes = {}
+        # First pass: discover all attribute names, types, and classification categories
+        attr_info = {}
+        for obj in anno:
+            if "attributes" in obj:
+                for attr_name, attr_value in obj["attributes"].items():
+                    if attr_name not in attr_info:
+                        # Determine attribute type
+                        if isinstance(attr_value, (int, float)):
+                            attr_info[attr_name] = {"type": "regression", "categories": None}
+                        elif isinstance(attr_value, str):
+                            attr_info[attr_name] = {"type": "classification", "categories": {}}
+                        else:
+                            continue  # Skip unsupported types
+
+                    # Build category mapping for classification attributes
+                    if attr_info[attr_name]["type"] == "classification":
+                        if attr_value not in attr_info[attr_name]["categories"]:
+                            # Assign a new integer ID for the new category
+                            attr_info[attr_name]["categories"][attr_value] = len(attr_info[attr_name]["categories"])
+
+        # If no attributes are found in any annotation, return empty dict
+        if not attr_info:
+            return {}
+
+        # Second pass: create tensors, populating with defaults for missing attributes
+        for attr_name, info in attr_info.items():
+            values = []
+            attr_type = info["type"]
+
+            for obj in anno:
+                # Get the attribute value, or a default if missing
+                attr_value = obj.get("attributes", {}).get(attr_name)
+
+                if attr_type == "regression":
+                    # Default to 0.0 for missing regression attributes
+                    values.append(float(attr_value) if attr_value is not None else 0.0)
+
+                elif attr_type == "classification":
+                    # Default to -1 for missing classification attributes
+                    if attr_value is not None:
+                        category_id = info["categories"][attr_value]
+                        values.append(category_id)
+                    else:
+                        values.append(-1)
+
+            # Convert the full list to a tensor
+            if attr_type == "regression":
+                attr_tensor = torch.tensor(values, dtype=torch.float32)
+            elif attr_type == "classification":
+                attr_tensor = torch.tensor(values, dtype=torch.int64)
+
+            # Now, filter the tensor using the keep_mask
+            attributes[attr_name] = attr_tensor[keep_mask]
+
+            # Store the category mapping for classification attributes
+            if info["categories"] is not None:
+                attributes[f"{attr_name}_categories"] = info["categories"]
+
+        return attributes
+
     def __call__(self, image, target):
-        # Handle different image types after transforms
-        try:
-            if hasattr(image, 'size') and callable(getattr(image, 'size', None)) is False:
-                # PIL Image - check if size is not callable (PIL Image.size is a tuple, not function)
-                size = image.size
-                if isinstance(size, (tuple, list)) and len(size) == 2:
-                    w, h = size
-                else:
-                    raise ValueError(f"Invalid size format: {size}")
-            elif hasattr(image, 'shape'):
-                # Tensor (after transforms) - CHW format
-                shape = image.shape
-                if isinstance(shape, torch.Size) and len(shape) >= 3:
-                    h, w = shape[1:3]
-                elif hasattr(shape, '__getitem__') and len(shape) >= 3:
-                    h, w = shape[1:3]
-                else:
-                    raise ValueError(f"Invalid shape: {shape}")
-            else:
-                # Fallback: assume it's a tensor or similar
-                print(f"Warning: Unknown image type: {type(image)}, attributes: {dir(image)}")
-                h, w = 640, 640  # Default fallback
-        except Exception as e:
-            print(f"Error getting image dimensions: {e}, image type: {type(image)}")
-            h, w = 640, 640  # Default fallback
+        # Fallback for image_id
+        image_id = target.get("image_id", torch.tensor([0]))
 
-        annotations = target.get("annotations", [])
+        # Get image dimensions
+        if isinstance(image, Image.Image):
+            w, h = image.size
+        elif hasattr(image, 'shape'):
+            # Assumes tensor in CHW format
+            h, w = image.shape[-2:]
+        else:
+            # Fallback if type is unknown
+            w, h = 640, 640
 
-        # Handle case where annotations might be a string or other format after transforms
-        if isinstance(annotations, str):
-            print(f"Warning: annotations is a string: {annotations}")
-            annotations = []
+        anno = target.get("annotations", [])
 
-        if not annotations:
-            # Handle empty annotations
+        # Filter out invalid or empty annotations
+        anno = [obj for obj in anno if obj.get("bbox") and (obj.get("iscrowd", 0) == 0)]
+
+        if not anno:
+            # Handle case with no valid annotations
             target = {
                 "boxes": torch.zeros((0, 4), dtype=torch.float32),
-                "labels": torch.zeros((0,), dtype=torch.int64),
-                "image_id": torch.tensor([0]),
-                "area": torch.zeros((0,), dtype=torch.float32),
-                "iscrowd": torch.zeros((0,), dtype=torch.int64),
+                "labels": torch.zeros(0, dtype=torch.int64),
+                "image_id": image_id,
+                "area": torch.zeros(0, dtype=torch.float32),
+                "iscrowd": torch.zeros(0, dtype=torch.int64),
                 "orig_size": torch.as_tensor([int(h), int(w)]),
                 "size": torch.as_tensor([int(h), int(w)])
             }
             return image, target
 
-        # Convert YOLO annotations to expected format
-        boxes = []
-        classes = []
-        areas = []
-        iscrowd = []
-
-        for i, anno in enumerate(annotations):
-            # Handle different annotation formats
-            if isinstance(anno, str):
-                print(f"Warning: annotation {i} is a string: {anno}")
-                continue
-            elif not isinstance(anno, dict):
-                print(f"Warning: annotation {i} is not a dict: {type(anno)} - {anno}")
-                continue
-
-            # YOLO annotations are already in pixel coordinates: [x, y, w, h]
-            class_id = anno.get("category_id", 0)
-            bbox = anno.get("bbox", [0, 0, 0, 0])
-
-            if not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
-                print(f"Warning: invalid bbox for annotation {i}: {bbox}")
-                continue
-
-            x = bbox[0]
-            y = bbox[1]
-            box_w = bbox[2]
-            box_h = bbox[3]
-
-            # Ensure box is within image bounds
-            x = max(0, min(x, w))
-            y = max(0, min(y, h))
-            box_w = min(box_w, w - x)
-            box_h = min(box_h, h - y)
-
-            boxes.append([x, y, x + box_w, y + box_h])
-            classes.append(class_id)
-            areas.append(anno.get("area", box_w * box_h))
-            iscrowd.append(anno.get("iscrowd", 0))
-
-        # Convert to tensors
+        # Extract annotations
+        boxes = [obj["bbox"] for obj in anno]
         boxes = torch.as_tensor(boxes, dtype=torch.float32).reshape(-1, 4)
-        classes = torch.tensor(classes, dtype=torch.int64)
-        areas = torch.tensor(areas, dtype=torch.float32)
-        iscrowd = torch.tensor(iscrowd, dtype=torch.int64)
 
-        target = {
-            "boxes": boxes,
-            "labels": classes,
-            "image_id": torch.tensor([0]),  # Placeholder image ID
-            "area": areas,
-            "iscrowd": iscrowd,
-            "orig_size": torch.as_tensor([int(h), int(w)]),
-            "size": torch.as_tensor([int(h), int(w)])
-        }
+        # Convert from XYWH to XYXY
+        boxes[:, 2:] += boxes[:, :2]
+        boxes[:, 0::2].clamp_(min=0, max=w)
+        boxes[:, 1::2].clamp_(min=0, max=h)
+
+        classes = [obj["category_id"] for obj in anno]
+        classes = torch.tensor(classes, dtype=torch.int64)
+
+        # Add area and iscrowd
+        area = torch.tensor([obj.get("area", 0) for obj in anno], dtype=torch.float32)
+        iscrowd = torch.tensor([obj.get("iscrowd", 0) for obj in anno], dtype=torch.int64)
+
+        # Filter out zero-area boxes
+        keep = (boxes[:, 3] > boxes[:, 1]) & (boxes[:, 2] > boxes[:, 0])
+
+        target = {}
+        target["boxes"] = boxes[keep]
+        target["labels"] = classes[keep]
+        target["image_id"] = image_id
+        target["area"] = area[keep]
+        target["iscrowd"] = iscrowd[keep]
+
+        # Process attributes
+        attributes = self._process_attributes(anno, keep)
+        if attributes:
+            target["attributes"] = attributes
+
+        target["orig_size"] = torch.as_tensor([int(h), int(w)])
+        target["size"] = torch.as_tensor([int(h), int(w)])
 
         return image, target
 
@@ -233,18 +275,18 @@ class YoloDetection(torch.utils.data.Dataset):
         if label_path.exists():
             annotations = self._parse_yolo_annotation(label_path, img.size)
 
+        # Create target dict
+        target = {
+            "annotations": annotations,
+            "image_id": torch.tensor([idx])  # Add image_id
+        }
+
         # Apply transforms
         if self.transforms is not None:
-            img, target = self.transforms(img, {"annotations": annotations})
-            # The transforms return the target directly, but we need to extract annotations if present
-            if "annotations" in target:
-                annotations = target["annotations"]
-            elif isinstance(target, dict) and "annotations" not in target:
-                # If transforms don't return annotations, keep original
-                pass
+            img, target = self.transforms(img, target)
 
         # Convert YOLO format to expected training format
-        img, target = self.prepare(img, {"annotations": annotations})
+        img, target = self.prepare(img, target)
 
         return img, target
 

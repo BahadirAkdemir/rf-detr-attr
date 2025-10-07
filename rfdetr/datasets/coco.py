@@ -335,6 +335,7 @@ class ConvertCoco(object):
         Process attributes from annotations.
         Supports classification (categorical strings) and regression (numerical) attributes only.
         String-to-number mapping is handled at the COCO format level.
+        Handles sparse attributes by padding with default values.
 
         Args:
             anno: List of annotation objects
@@ -347,50 +348,62 @@ class ConvertCoco(object):
             return {}
 
         attributes = {}
-
-        # First pass: collect all attribute names and their types
-        attr_info = {}  # name -> {type, values, categories}
-
+        # First pass: discover all attribute names, types, and classification categories
+        attr_info = {}
         for obj in anno:
             if "attributes" in obj:
                 for attr_name, attr_value in obj["attributes"].items():
                     if attr_name not in attr_info:
-                        # Determine attribute type - only support string (classification) or number (regression)
+                        # Determine attribute type
                         if isinstance(attr_value, (int, float)):
-                            attr_info[attr_name] = {"type": "regression", "values": [], "categories": None}
+                            attr_info[attr_name] = {"type": "regression", "categories": None}
                         elif isinstance(attr_value, str):
-                            attr_info[attr_name] = {"type": "classification", "values": [], "categories": {}}
+                            attr_info[attr_name] = {"type": "classification", "categories": {}}
                         else:
-                            # Skip unsupported types (including lists)
-                            continue
+                            continue  # Skip unsupported types
 
-                    # Collect values and build category mapping for strings
-                    if attr_info[attr_name]["type"] == "regression":
-                        attr_info[attr_name]["values"].append(float(attr_value))
-                    elif attr_info[attr_name]["type"] == "classification":
-                        # Build category mapping: string -> int ID
+                    # Build category mapping for classification attributes
+                    if attr_info[attr_name]["type"] == "classification":
                         if attr_value not in attr_info[attr_name]["categories"]:
+                            # Assign a new integer ID for the new category
                             attr_info[attr_name]["categories"][attr_value] = len(attr_info[attr_name]["categories"])
-                        attr_info[attr_name]["values"].append(attr_info[attr_name]["categories"][attr_value])
 
-        # Second pass: process each attribute
+        # If no attributes are found in any annotation, return empty dict
+        if not attr_info:
+            return {}
+
+        # Second pass: create tensors, populating with defaults for missing attributes
         for attr_name, info in attr_info.items():
-            values = info["values"]
+            values = []
             attr_type = info["type"]
 
-            if attr_type == "regression":
-                # Numerical regression - convert to float tensor
-                attr_values = torch.tensor(values, dtype=torch.float32)
-                attributes[attr_name] = attr_values[keep_mask]
-                # Store the original string categories for classification attributes
-                if info["categories"]:
-                    attributes[f"{attr_name}_categories"] = info["categories"]
+            for obj in anno:
+                # Get the attribute value, or a default if missing
+                attr_value = obj.get("attributes", {}).get(attr_name)
 
+                if attr_type == "regression":
+                    # Default to 0.0 for missing regression attributes
+                    values.append(float(attr_value) if attr_value is not None else 0.0)
+
+                elif attr_type == "classification":
+                    # Default to -1 for missing classification attributes
+                    if attr_value is not None:
+                        category_id = info["categories"][attr_value]
+                        values.append(category_id)
+                    else:
+                        values.append(-1)
+
+            # Convert the full list to a tensor
+            if attr_type == "regression":
+                attr_tensor = torch.tensor(values, dtype=torch.float32)
             elif attr_type == "classification":
-                # String classification - already converted to numerical IDs
-                attr_values = torch.tensor(values, dtype=torch.int64)
-                attributes[attr_name] = attr_values[keep_mask]
-                # Store the category mapping for model use
+                attr_tensor = torch.tensor(values, dtype=torch.int64)
+
+            # Now, filter the tensor using the keep_mask
+            attributes[attr_name] = attr_tensor[keep_mask]
+
+            # Store the category mapping for classification attributes
+            if info["categories"] is not None:
                 attributes[f"{attr_name}_categories"] = info["categories"]
 
         return attributes
